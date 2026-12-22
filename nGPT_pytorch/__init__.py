@@ -14,6 +14,10 @@ from nGPT_pytorch.mps_slerp import (
     mps_slerp
 )
 
+from nGPT_pytorch.mps_minkowski import (
+    is_mps_minkowski_available
+)
+
 from nGPT_pytorch.nTransformer import nTransformer
 
 from nGPT_pytorch.eGPT import (
@@ -25,4 +29,18 @@ from nGPT_pytorch.eGPT import (
     EuclideanAttention,
     EuclideanFeedForward,
     eGPT
+)
+
+from nGPT_pytorch.hGPT import (
+    Curvature,
+    minkowski_sim,
+    minkowski_geodesic_dist,
+    antipodal_minkowski_sim,
+    hlerp,
+    lorentz_lerp,
+    MinkowskiLinear,
+    HyperbolicResidual,
+    HyperbolicAttention,
+    HyperbolicFeedForward,
+    hGPT
 )

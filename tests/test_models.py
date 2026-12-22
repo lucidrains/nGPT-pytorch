@@ -13,7 +13,15 @@ from nGPT_pytorch import (
     CenterNorm,
     EuclideanLinear,
     EuclideanAttention,
-    eGPT
+    eGPT,
+    minkowski_sim,
+    minkowski_geodesic_dist,
+    antipodal_minkowski_sim,
+    hlerp,
+    lorentz_lerp,
+    MinkowskiLinear,
+    HyperbolicAttention,
+    hGPT
 )
 from nGPT_pytorch.eGPT import pairwise_l2_dist_squared, pairwise_antipodal_l2_sim
 from nGPT_pytorch.evo import cross_over_ngpt
@@ -273,3 +281,199 @@ def test_egpt_antipodal_modes(antipodal, attn_antipodal, logit_antipodal):
     loss = model(x, return_loss = True)
     assert torch.isfinite(loss)
     loss.backward()
+
+# hGPT (hyperbolic Minkowski)
+
+def _ambient_hyperboloid(x: torch.Tensor, c: float) -> torch.Tensor:
+    x0 = (x.square().sum(dim = -1, keepdim = True) + 1. / c).sqrt()
+    return torch.cat((x0, x), dim = -1)
+
+def _minkowski_inner(X: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
+    return -X[..., :1] * Y[..., :1] + (X[..., 1:] * Y[..., 1:]).sum(dim = -1, keepdim = True)
+
+def test_minkowski_distances_match_ambient_and_flat_limit():
+    torch.manual_seed(0)
+    x = torch.randn(2, 12, 16, dtype = torch.float64) * 0.5
+    w = torch.randn(20, 16, dtype = torch.float64) * 0.5
+    c = 1.5
+
+    X = _ambient_hyperboloid(x, c)
+    W = _ambient_hyperboloid(w, c)
+    W_neg = _ambient_hyperboloid(-w, c)
+
+    inner = -X[..., :1] @ W[..., :1].T + x @ w.T
+    expected_sim = inner + 1. / c
+    expected_geod = (1. / math.sqrt(c)) * (-c * inner).clamp(min = 1.).acosh()
+
+    inner_neg = -X[..., :1] @ W_neg[..., :1].T + x @ (-w).T
+    expected_geod_neg = (1. / math.sqrt(c)) * (-c * inner_neg).clamp(min = 1.).acosh()
+
+    assert torch.allclose(minkowski_sim(x, w, c), expected_sim, atol = 1e-6, rtol = 1e-6)
+    assert torch.allclose(minkowski_geodesic_dist(x, w, c, eps = 1e-12), expected_geod, atol = 1e-5, rtol = 1e-5)
+    assert torch.allclose(antipodal_minkowski_sim(x, w, c, eps = 1e-12), expected_geod_neg - expected_geod, atol = 1e-5, rtol = 1e-5)
+
+    # exact flat Euclidean limit c -> 0+
+    assert torch.allclose(-2. * minkowski_sim(x, w, 0.), l2_dist_squared(x, w), atol = 1e-6)
+    assert torch.allclose(antipodal_minkowski_sim(x, w, 0.), antipodal_l2_sim(x, w), atol = 1e-6)
+
+    # pairwise attention inputs match flat limit
+    q = torch.randn(2, 4, 10, 16) * 0.5
+    k = torch.randn(2, 4, 10, 16) * 0.5
+    assert torch.allclose(-2. * minkowski_sim(q, k, 0.), pairwise_l2_dist_squared(q, k), atol = 1e-5)
+    assert torch.allclose(antipodal_minkowski_sim(q, k, 0.), pairwise_antipodal_l2_sim(q, k), atol = 1e-5)
+    assert torch.allclose(minkowski_geodesic_dist(q, k, 0.), pairwise_l2_dist_squared(q, k).add(1e-6).sqrt(), atol = 1e-5)
+
+def test_hlerp_geodesic_properties_and_gradcheck():
+    torch.manual_seed(0)
+    c = 1.25
+    a = torch.randn(4, 12, 32, dtype = torch.float64) * 0.6
+    b = torch.randn(4, 12, 32, dtype = torch.float64) * 0.6
+
+    assert torch.allclose(hlerp(a, b, 0.0, c), a, atol = 1e-6)
+    assert torch.allclose(hlerp(a, b, 1.0, c), b, atol = 1e-6)
+    assert torch.allclose(hlerp(a, b, 0.35, 0.0), a.lerp(b, 0.35), atol = 1e-6)
+
+    def pair_geod(u, v):
+        U = _ambient_hyperboloid(u, c)
+        V = _ambient_hyperboloid(v, c)
+        return (1. / math.sqrt(c)) * (-c * _minkowski_inner(U, V).squeeze(-1)).clamp(min = 1.).acosh()
+
+    dist_ab = pair_geod(a, b)
+    for t in (0.1, 0.25, 0.5, 0.75, 0.9):
+        mid = hlerp(a, b, t, c)
+        assert torch.allclose(pair_geod(a, mid), t * dist_ab, atol = 1e-5)
+        assert torch.allclose(pair_geod(mid, b), (1. - t) * dist_ab, atol = 1e-5)
+
+    # midpoint of lorentz_lerp matches exact geodesic hlerp at t = 0.5
+    assert torch.allclose(lorentz_lerp(a, b, 0.5, c), hlerp(a, b, 0.5, c), atol = 1e-6)
+
+    # lorentz_lerp stays bounded even if unconstrained t drifts outside [0, 1]
+    t_neg = torch.full((32,), -0.5, dtype = torch.float64)
+    ext_ll = lorentz_lerp(a * 10., b * 10., t_neg, c)
+    assert torch.isfinite(ext_ll).all() and ext_ll.norm(dim = -1).max() < 500.
+
+    # extrapolation & large-distance stability
+    for t in (-0.3, 1.4):
+        ext = hlerp(a, b, t, c)
+        assert torch.allclose(pair_geod(a, ext), abs(t) * dist_ab, atol = 1e-5)
+
+    a_far = torch.randn(2, 4, 16) * 50.
+    assert torch.isfinite(hlerp(a_far, -a_far, 0.3, 1.0)).all()
+
+    # float64 gradcheck w.r.t. a, b, t, and curvature (generic & coincident)
+    torch.manual_seed(42)
+    ag = (torch.randn(2, 3, 6, dtype = torch.float64) * 0.5).requires_grad_(True)
+    bg = (torch.randn(2, 3, 6, dtype = torch.float64) * 0.5).requires_grad_(True)
+    tg = torch.tensor([0.35], dtype = torch.float64, requires_grad = True)
+    cg = torch.tensor(1.2, dtype = torch.float64, requires_grad = True)
+    assert gradcheck(hlerp, (ag, bg, tg, cg), eps = 1e-6, atol = 1e-4)
+    assert gradcheck(hlerp, (ag, ag.detach().clone().requires_grad_(True), tg, cg), eps = 1e-6, atol = 1e-4)
+
+def test_minkowski_linear_zero_dist_grad_and_flat_limit():
+    torch.manual_seed(0)
+    x = torch.randn(2, 8, 16, requires_grad = True)
+
+    lin_h = MinkowskiLinear(16, 24, curvature = 0., antipodal = True, bias = False)
+    lin_e = EuclideanLinear(16, 24, antipodal = True, bias = False)
+    with torch.no_grad():
+        lin_e.weight.copy_(lin_h.weight)
+    assert torch.allclose(lin_h(x), lin_e(x), atol = 1e-5)
+
+    lin_c = MinkowskiLinear(16, 24, curvature = 1.0, antipodal = False, bias = False)
+    x_exact = lin_c.weight[:4].detach().clone().requires_grad_(True)
+    lin_c(x_exact).sum().backward()
+    assert torch.isfinite(x_exact.grad).all() and torch.isfinite(lin_c.weight.grad).all()
+
+def test_hyperbolic_attention_causality_and_masking():
+    torch.manual_seed(0)
+    attn = HyperbolicAttention(32, dim_head = 16, heads = 2, causal = True, tie_qk = True, curvature = 1.0)
+    assert attn.to_q is attn.to_k
+
+    x = torch.randn(1, 10, 32)
+    x_mod = x.clone()
+    x_mod[:, 6:, :] = torch.randn(1, 4, 32)
+    assert torch.allclose(attn(x)[:, :6, :], attn(x_mod)[:, :6, :], atol = 1e-5)
+
+    attn_nc = HyperbolicAttention(32, dim_head = 16, heads = 2, causal = False, curvature = 1.0)
+    mask = torch.ones(2, 10, dtype = torch.bool)
+    mask[0, :] = False
+    out_nc = attn_nc(torch.randn(2, 10, 32), mask = mask)
+    assert torch.isfinite(out_nc).all() and torch.allclose(out_nc[0], torch.zeros_like(out_nc[0]))
+
+@param('use_hlerp', (True, False))
+@param('use_center_norm', (True, False))
+@param('learned_curvature', (False, True))
+@param('tied_embedding', (False, True))
+def test_hgpt_variants(use_hlerp, use_center_norm, learned_curvature, tied_embedding):
+    torch.manual_seed(0)
+    model = hGPT(
+        num_tokens = 64,
+        dim = 64,
+        depth = 3,
+        dim_head = 16,
+        heads = 4,
+        curvature = 0.2,
+        learned_curvature = learned_curvature,
+        use_center_norm = use_center_norm,
+        use_hlerp = use_hlerp,
+        tied_embedding = tied_embedding
+    )
+
+    x = torch.randint(0, 64, (2, 24))
+    logits = model(x)
+    assert logits.shape == (2, 24, 64) and torch.isfinite(logits).all()
+
+    loss = model(x, return_loss = True)
+    assert torch.isfinite(loss)
+    loss.backward()
+
+    for name, p in model.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None and torch.isfinite(p.grad).all(), f'bad grad for {name}'
+
+@param('antipodal', (False, True))
+@param('attn_antipodal', (False, True))
+@param('logit_antipodal', (False, True))
+def test_hgpt_antipodal_modes(antipodal, attn_antipodal, logit_antipodal):
+    model = hGPT(
+        num_tokens = 32,
+        dim = 32,
+        depth = 2,
+        dim_head = 16,
+        heads = 2,
+        antipodal = antipodal,
+        attn_antipodal = attn_antipodal,
+        logit_antipodal = logit_antipodal
+    )
+    x = torch.randint(0, 32, (2, 16))
+    loss = model(x, return_loss = True)
+    assert torch.isfinite(loss)
+    loss.backward()
+
+def test_hgpt_grouped_hyperboloids_and_dtypes():
+    torch.manual_seed(1)
+    for use_hlerp in (True, False):
+        model = hGPT(
+            num_tokens = 32,
+            dim = 64,
+            depth = 2,
+            dim_head = 16,
+            heads = 4,
+            num_hyperboloids = 2,
+            use_hlerp = use_hlerp
+        )
+        x = torch.randint(0, 32, (2, 16))
+        loss = model(x, return_loss = True)
+        assert torch.isfinite(loss)
+        loss.backward()
+
+    a = torch.randn(2, 6, 32) * 0.5
+    b = torch.randn(2, 6, 32) * 0.5
+    for dtype in (torch.float16, torch.bfloat16):
+        af = a.to(dtype).detach().requires_grad_(True)
+        bf = b.to(dtype).detach().requires_grad_(True)
+        tf = torch.tensor([0.25], dtype = dtype, requires_grad = True)
+        y = hlerp(af, bf, tf, 1.0)
+        assert y.dtype == dtype and torch.isfinite(y).all()
+        y.sum().backward()
+        assert torch.isfinite(af.grad).all()
