@@ -3,7 +3,7 @@ from __future__ import annotations
 from functools import partial
 
 import torch
-from torch import nn
+from torch import nn, Tensor
 from torch.nn import Module, ModuleList
 import torch.nn.functional as F
 from torch.nn.utils.parametrize import register_parametrization
@@ -62,6 +62,55 @@ def l2norm(
         out = torch.cat([*out], dim = dim)
 
     return out
+
+def slerp(
+    a: Tensor,
+    b: Tensor,
+    t: float | Tensor,
+    dim = -1,
+    groups = 1,
+    dot_threshold = 0.9995,
+    eps = 1e-6,
+    use_mps_kernel = True
+):
+    if use_mps_kernel:
+        from nGPT_pytorch.mps_slerp import can_use_mps_slerp, mps_slerp
+        if can_use_mps_slerp(a, b, t, dim = dim, groups = groups):
+            return mps_slerp(a, b, t, groups = groups, dot_threshold = dot_threshold, eps = eps)
+
+    orig_dtype = a.dtype
+    compute_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+
+    if groups > 1:
+        assert dim == -1, 'grouped slerp only supports dim = -1'
+        a, b = (rearrange(x, '... (g d) -> ... g d', g = groups) for x in (a, b))
+
+        if torch.is_tensor(t) and t.ndim == 1 and t.shape[0] == groups:
+            t = rearrange(t, 'g -> g 1')
+
+    a, b = (F.normalize(x.to(compute_dtype), dim = dim, p = 2) for x in (a, b))
+
+    if torch.is_tensor(t):
+        t = t.to(compute_dtype)
+
+    dot = (a * b).sum(dim = dim, keepdim = True)
+
+    is_collinear = dot.abs() > dot_threshold
+
+    safe_dot = torch.where(is_collinear, torch.zeros_like(dot), dot).clamp(-1. + eps, 1. - eps)
+
+    theta = safe_dot.acos()
+    sin_theta = theta.sin()
+
+    slerp_out = (((1. - t) * theta).sin() / sin_theta) * a + ((t * theta).sin() / sin_theta) * b
+    lerp_out = F.normalize(a.lerp(b, t), dim = dim, p = 2)
+
+    out = torch.where(is_collinear, lerp_out, slerp_out)
+
+    if groups > 1:
+        out = rearrange(out, '... g d -> ... (g d)')
+
+    return out.to(orig_dtype)
 
 # scale
 
@@ -316,13 +365,16 @@ class nTransformer(Module):
             enable_math = True,
             enable_mem_efficient = True
         ),
-        norm_eps = 0. # greater than 0 allows the norm to be around (1. - norm_eps) to (1. + norm_eps)
+        norm_eps = 0., # greater than 0 allows the norm to be around (1. - norm_eps) to (1. + norm_eps)
+        use_slerp = False # if True, uses exact geodesic SLERP instead of LERP + L2 normalization for residuals
     ):
         super().__init__()
         self.l2norm = partial(l2norm, norm_eps = norm_eps, groups = num_hyperspheres)
 
         self.dim = dim
         self.causal = causal
+        self.num_hyperspheres = num_hyperspheres
+        self.use_slerp = use_slerp
         alpha_init = default(alpha_init, 1. / depth)        
 
         self.layers = ModuleList([])
@@ -382,14 +434,16 @@ class nTransformer(Module):
                 num_hyperspheres = num_hyperspheres
             )
 
+            alpha_dim = num_hyperspheres if use_slerp else dim
+
             attn_interp_factor = Scale(
-                dim,
+                alpha_dim,
                 default(alpha_attn_init_, alpha_init),
                 default(alpha_attn_scale_, dim ** -0.5)
             )
 
             ff_interp_factor = Scale(
-                dim,
+                alpha_dim,
                 default(alpha_ff_init_, alpha_init),
                 default(alpha_ff_scale_, dim ** -0.5)
             )
@@ -416,11 +470,19 @@ class nTransformer(Module):
 
         for attn, ff, attn_alpha, ff_alpha in self.layers:
 
-            attn_out = l2norm(attn(tokens, mask = mask))
-            tokens = l2norm(tokens.lerp(attn_out, attn_alpha()))
+            attn_out = self.l2norm(attn(tokens, mask = mask))
 
-            ff_out = l2norm(ff(tokens))
-            tokens = l2norm(tokens.lerp(ff_out, ff_alpha()))
+            if self.use_slerp:
+                tokens = slerp(tokens, attn_out, attn_alpha(), groups = self.num_hyperspheres)
+            else:
+                tokens = self.l2norm(tokens.lerp(attn_out, attn_alpha()))
+
+            ff_out = self.l2norm(ff(tokens))
+
+            if self.use_slerp:
+                tokens = slerp(tokens, ff_out, ff_alpha(), groups = self.num_hyperspheres)
+            else:
+                tokens = self.l2norm(tokens.lerp(ff_out, ff_alpha()))
 
         return tokens
 

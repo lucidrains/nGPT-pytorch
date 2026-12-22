@@ -3,7 +3,7 @@ from __future__ import annotations
 from functools import partial
 
 import torch
-from torch import nn
+from torch import nn, Tensor
 from torch.nn import Module, ModuleList
 import torch.nn.functional as F
 from torch.nn.utils.parametrize import register_parametrization
@@ -62,6 +62,57 @@ def l2norm(
 
     return out
 
+# spherical linear interpolation
+
+def slerp(
+    a: Tensor,
+    b: Tensor,
+    t: float | Tensor,
+    dim = -1,
+    groups = 1,
+    dot_threshold = 0.9995,
+    eps = 1e-6,
+    use_mps_kernel = True
+):
+    if use_mps_kernel:
+        from nGPT_pytorch.mps_slerp import can_use_mps_slerp, mps_slerp
+        if can_use_mps_slerp(a, b, t, dim = dim, groups = groups):
+            return mps_slerp(a, b, t, groups = groups, dot_threshold = dot_threshold, eps = eps)
+
+    orig_dtype = a.dtype
+    compute_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+
+    if groups > 1:
+        assert dim == -1, 'grouped slerp only supports dim = -1'
+        a, b = (rearrange(x, '... (g d) -> ... g d', g = groups) for x in (a, b))
+
+        if torch.is_tensor(t) and t.ndim == 1 and t.shape[0] == groups:
+            t = rearrange(t, 'g -> g 1')
+
+    a, b = (F.normalize(x.to(compute_dtype), dim = dim, p = 2) for x in (a, b))
+
+    if torch.is_tensor(t):
+        t = t.to(compute_dtype)
+
+    dot = (a * b).sum(dim = dim, keepdim = True)
+
+    is_collinear = dot.abs() > dot_threshold
+
+    safe_dot = torch.where(is_collinear, torch.zeros_like(dot), dot).clamp(-1. + eps, 1. - eps)
+
+    theta = safe_dot.acos()
+    sin_theta = theta.sin()
+
+    slerp_out = (((1. - t) * theta).sin() / sin_theta) * a + ((t * theta).sin() / sin_theta) * b
+    lerp_out = F.normalize(a.lerp(b, t), dim = dim, p = 2)
+
+    out = torch.where(is_collinear, lerp_out, slerp_out)
+
+    if groups > 1:
+        out = rearrange(out, '... g d -> ... (g d)')
+
+    return out.to(orig_dtype)
+
 # scale
 
 class Scale(Module):
@@ -78,6 +129,8 @@ class Scale(Module):
         self.dim = dim
         self.scale = nn.Parameter(torch.ones(dim) * scale)
         self.forward_scale = init / scale
+
+    __hash__ = Module.__hash__
 
     def __eq__(self, other):
         return (
@@ -98,11 +151,16 @@ class Residual(Module):
         init: float,
         scale: float | None = None,
         groups = 1,
-        norm_eps = 0.
+        norm_eps = 0.,
+        use_slerp = False
     ):
         super().__init__()
         self.fn = fn
-        self.branch_scale = Scale(dim, init, default(scale, dim ** -0.5))
+        self.groups = groups
+        self.use_slerp = use_slerp
+
+        scale_dim = groups if use_slerp else dim
+        self.branch_scale = Scale(scale_dim, init, default(scale, dim ** -0.5))
         self.l2norm = L2Norm(dim = -1, norm_eps = norm_eps, groups = groups)
 
     def forward(self, x, **kwargs):
@@ -116,7 +174,11 @@ class Residual(Module):
             out, *rest = out
 
         out = self.l2norm(out)
-        out = self.l2norm(residual.lerp(out, self.branch_scale()))
+
+        if self.use_slerp:
+            out = slerp(residual, out, self.branch_scale(), groups = self.groups)
+        else:
+            out = self.l2norm(residual.lerp(out, self.branch_scale()))
 
         if tuple_output:
             out = (out, *rest)
@@ -163,6 +225,8 @@ class NormLinear(Module):
             )
 
         self.norm_weights_()
+
+    __hash__ = Module.__hash__
 
     def __eq__(self, x):
         return (
@@ -245,8 +309,10 @@ class Attention(Module):
 
         self.to_out = NormLinear_(dim_inner, dim, norm_dim_in = False)
 
+    __hash__ = Module.__hash__
+
     def __eq__(x, y):
-        return x.dim == y.dim and x.heads == y.heads and x.dim_head == y.dim_head
+        return isinstance(y, Attention) and x.dim == y.dim and x.heads == y.heads and x.dim_head == y.dim_head
 
     def forward(
         self,
@@ -344,8 +410,10 @@ class FeedForward(Module):
 
         self.to_out = NormLinear_(dim_inner, dim, norm_dim_in = False)
 
+    __hash__ = Module.__hash__
+
     def __eq__(x, y):
-        return x.dim == y.dim and x.expand_factor == y.expand_factor
+        return isinstance(y, FeedForward) and x.dim == y.dim and x.expand_factor == y.expand_factor
 
     def forward(self, x):
         hidden, gate = self.to_hidden(x), self.to_gate(x)
@@ -394,7 +462,8 @@ class nGPT(Module):
             enable_math = True,
             enable_mem_efficient = True
         ),
-        norm_eps = 0. # greater than 0 allows the norm to be around (1. - norm_eps) to (1. + norm_eps)
+        norm_eps = 0., # greater than 0 allows the norm to be around (1. - norm_eps) to (1. + norm_eps)
+        use_slerp = False # if True, uses exact geodesic SLERP instead of LERP + L2 normalization for residuals
     ):
         super().__init__()
         NormLinear_ = partial(NormLinear, parametrize = not manual_norm_weights, norm_eps = norm_eps, groups = num_hyperspheres)
@@ -408,6 +477,7 @@ class nGPT(Module):
         self.ff_expand_factor = ff_expand_factor
 
         self.causal = causal
+        self.use_slerp = use_slerp
         alpha_init = default(alpha_init, 1. / depth)
 
         self.add_value_residual = add_value_residual # https://arxiv.org/abs/2410.17897v1
@@ -476,14 +546,20 @@ class nGPT(Module):
                 attn,
                 dim,
                 default(alpha_attn_init_, alpha_init),
-                default(alpha_attn_scale_, dim ** -0.5)
+                default(alpha_attn_scale_, dim ** -0.5),
+                groups = num_hyperspheres,
+                norm_eps = norm_eps,
+                use_slerp = use_slerp
             )
 
             ff_with_residual = Residual(
                 ff,
                 dim,
                 default(alpha_ff_init_, alpha_init),
-                default(alpha_ff_scale_, dim ** -0.5)
+                default(alpha_ff_scale_, dim ** -0.5),
+                groups = num_hyperspheres,
+                norm_eps = norm_eps,
+                use_slerp = use_slerp
             )
 
             self.layers.append(ModuleList([attn_with_residual, ff_with_residual]))
@@ -493,6 +569,8 @@ class nGPT(Module):
         self.logit_scale = Scale(num_tokens, s_logit_init, default(s_logit_scale, dim ** -0.5))
 
         self.ignore_index = ce_ignore_index
+
+    __hash__ = Module.__hash__
 
     def __eq__(self, other):
         return (

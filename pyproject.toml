@@ -1,6 +1,6 @@
 [project]
 name = "nGPT-pytorch"
-version = "0.2.15"
+version = "0.3.0"
 description = "nGPT"
 authors = [
     { name = "Phil Wang", email = "lucidrains@gmail.com" }
@@ -58,3 +58,11 @@ allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["nGPT_pytorch"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "nGPT_pytorch",
+    "README.md",
+    "LICENSE",
+    "pyproject.toml",
+]

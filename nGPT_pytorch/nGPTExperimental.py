@@ -13,6 +13,8 @@ from einops.layers.torch import Rearrange
 
 from rotary_embedding_torch import RotaryEmbedding
 
+from nGPT_pytorch.nGPT import slerp
+
 # constants
 
 from torch.nn.attention import SDPBackend
@@ -89,11 +91,18 @@ class Residual(Module):
         fn: Module,
         dim: int,
         init: float,
-        scale: float
+        scale: float,
+        groups = 1,
+        norm_eps = 0.,
+        use_slerp = False
     ):
         super().__init__()
         self.fn = fn
-        self.branch_scale = Scale(dim, init, default(scale, dim ** -0.5))
+        self.groups = groups
+        self.use_slerp = use_slerp
+        scale_dim = groups if use_slerp else dim
+        self.branch_scale = Scale(scale_dim, init, default(scale, dim ** -0.5))
+        self.l2norm = L2Norm(dim = -1, norm_eps = norm_eps, groups = groups)
 
     def forward(self, x, **kwargs):
         residual = x
@@ -105,10 +114,13 @@ class Residual(Module):
         if is_tuple_output:
             branch_out, *rest = branch_out
 
-        branch_out = l2norm(branch_out)
+        branch_out = self.l2norm(branch_out)
         not_ortho = einsum(branch_out, residual, '... d, ... d -> ...').square().mean()
 
-        out = l2norm(residual.lerp(branch_out, self.branch_scale()))
+        if self.use_slerp:
+            out = slerp(residual, branch_out, self.branch_scale(), groups = self.groups)
+        else:
+            out = self.l2norm(residual.lerp(branch_out, self.branch_scale()))
 
         if is_tuple_output:
             out = (out, *rest)
@@ -356,7 +368,8 @@ class nGPT(Module):
             enable_math = True,
             enable_mem_efficient = True
         ),
-        norm_eps = 0. # greater than 0 allows the norm to be around (1. - norm_eps) to (1. + norm_eps)
+        norm_eps = 0., # greater than 0 allows the norm to be around (1. - norm_eps) to (1. + norm_eps)
+        use_slerp = False
     ):
         super().__init__()
         NormLinear_ = partial(NormLinear, parametrize = not manual_norm_weights, norm_eps = norm_eps, groups = num_hyperspheres)
@@ -428,14 +441,20 @@ class nGPT(Module):
                 attn,
                 dim,
                 default(alpha_attn_init_, alpha_init),
-                default(alpha_attn_scale_, dim ** -0.5)
+                default(alpha_attn_scale_, dim ** -0.5),
+                groups = num_hyperspheres,
+                norm_eps = norm_eps,
+                use_slerp = use_slerp
             )
 
             ff_with_residual = Residual(
                 ff,
                 dim,
                 default(alpha_ff_init_, alpha_init),
-                default(alpha_ff_scale_, dim ** -0.5)
+                default(alpha_ff_scale_, dim ** -0.5),
+                groups = num_hyperspheres,
+                norm_eps = norm_eps,
+                use_slerp = use_slerp
             )
 
             self.layers.append(ModuleList([attn_with_residual, ff_with_residual]))

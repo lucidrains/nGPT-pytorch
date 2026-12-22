@@ -26,7 +26,32 @@ model = nGPT(
     num_tokens = 256,
     dim = 512,
     depth = 4,
-    attn_norm_qk = True
+    attn_norm_qk = True,
+    use_slerp = False # set to True for exact geodesic SLERP residuals on the hypersphere
+)
+
+x = torch.randint(0, 256, (2, 2048))
+
+loss = model(x, return_loss = True)
+loss.backward()
+
+logits = model(x) # (2, 2048, 256)
+```
+
+For the pure Euclidean Transformer (`eGPT`), where all projections, attention similarities (via $L_2$ self-attention), and output logits operate via Euclidean distances with `CenterNorm` and Euclidean geodesic LERP (or weighted additive) residuals:
+
+```python
+import torch
+from nGPT_pytorch import eGPT
+
+model = eGPT(
+    num_tokens = 256,
+    dim = 512,
+    depth = 4,
+    antipodal = True,  # ||x + w|| - ||x - w|| Euclidean linear (set False for centered -||x - w||)
+    use_center_norm = True,
+    use_lerp = True,   # set to False for LipsFormer weighted additive residuals
+    tie_qk = False     # set to True for Kim et al. (2021) globally Lipschitz W_Q = W_K
 )
 
 x = torch.randint(0, 256, (2, 2048))
@@ -43,6 +68,12 @@ Enwik8
 
 ```bash
 $ python train.py
+```
+
+Or for the pure Euclidean Transformer:
+
+```bash
+$ python train_euclidean.py
 ```
 
 ## Citations
@@ -73,5 +104,28 @@ $ python train.py
     author  = {Zhanchao Zhou and Tianyi Wu and Zhiyun Jiang and Zhenzhong Lan},
     year    = {2024},
     url     = {https://api.semanticscholar.org/CorpusID:273532030}
+}
+```
+
+```bibtex
+@inproceedings{Kim2021TheLC,
+    title     = {The Lipschitz Constant of Self-Attention},
+    author    = {Hyunjik Kim and George Papamakarios and Andriy Mnih},
+    booktitle = {Proceedings of the 38th International Conference on Machine Learning (ICML)},
+    volume    = {139},
+    pages     = {5562--5571},
+    year      = {2021},
+    url       = {https://arxiv.org/abs/2006.04710}
+}
+```
+
+```bibtex
+@article{Qi2023LipsFormerIL,
+    title   = {LipsFormer: Introducing Lipschitz Continuity to Vision Transformers},
+    author  = {Xianbiao Qi and Jianan Wang and Yihao Chen and Yukai Shi and Lei Zhang},
+    journal = {ArXiv},
+    year    = {2023},
+    volume  = {abs/2304.09856},
+    url     = {https://arxiv.org/abs/2304.09856}
 }
 ```
