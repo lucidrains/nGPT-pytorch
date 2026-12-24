@@ -350,10 +350,19 @@ class Attention(Module):
 
         # for non-autoregressive masking
 
-        if exists(mask):
-            row_all_masked_out = ~mask.any(dim = -1)
+        row_all_masked_out = None
 
+        if exists(mask):
             mask = rearrange(mask, 'b j -> b 1 1 j')
+
+            # fold in the causal mask, as sdpa does not accept an attention mask together with is_causal
+
+            if self.causal:
+                i, j = q.shape[-2], k.shape[-2]
+                causal_mask = torch.ones((i, j), device = x.device, dtype = torch.bool).triu(j - i + 1)
+                mask = mask & ~causal_mask
+
+            row_all_masked_out = ~mask.any(dim = -1)
 
         # scale is sqrt(dk)
 
@@ -361,15 +370,15 @@ class Attention(Module):
             out = F.scaled_dot_product_attention(
                 q, k, v,
                 attn_mask = mask,
-                is_causal = self.causal,
+                is_causal = self.causal and not exists(mask),
                 scale = self.attn_scale
             )
 
         out = self.merge_heads(out)
         out = self.to_out(out)
 
-        if exists(mask) and row_all_masked_out.any():
-            out = out.masked_fill(row_all_masked_out[:, None, None], 0.)
+        if exists(row_all_masked_out) and row_all_masked_out.any():
+            out = out.masked_fill(rearrange(row_all_masked_out, 'b 1 i -> b i 1'), 0.)
 
         if not return_values:
             return out
@@ -610,6 +619,9 @@ class nGPT(Module):
         if return_loss:
             assert self.causal
             ids, labels = ids[:, :-1], ids[:, 1:]
+
+            if exists(mask):
+                mask = mask[:, :-1]
 
         tokens = token_embed[ids]
 

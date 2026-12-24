@@ -216,6 +216,48 @@ def test_euclidean_linear_exact_and_zero_distance_grad():
     lin(x_exact).sum().backward()
     assert torch.isfinite(x_exact.grad).all() and torch.isfinite(lin.weight.grad).all()
 
+def test_ngpt_causal_with_mask():
+    torch.manual_seed(0)
+    model = nGPT(num_tokens = 64, dim = 64, depth = 2, dim_head = 16, heads = 4)
+
+    ids = torch.randint(0, 64, (2, 16))
+    mask = torch.ones(2, 16, dtype = torch.bool)
+    mask[1, 10:] = False
+
+    logits = model(ids, mask = mask)
+    assert logits.shape == (2, 16, 64)
+
+    # masked out tokens must not influence the unmasked rows
+
+    changed_ids = ids.clone()
+    changed_ids[1, 10:] = torch.randint(0, 64, (6,))
+
+    changed_logits = model(changed_ids, mask = mask)
+    assert torch.allclose(logits[1, :10], changed_logits[1, :10], atol = 1e-5)
+
+    # mask is shifted along with the ids when training
+
+    loss = model(ids, mask = mask, return_loss = True)
+    assert torch.isfinite(loss)
+    loss.backward()
+
+def test_ntransformer_causal_with_mask():
+    torch.manual_seed(0)
+    model = nTransformer(dim = 64, depth = 2, dim_head = 16, heads = 4)
+
+    tokens = l2norm(torch.randn(2, 16, 64))
+    mask = torch.ones(2, 16, dtype = torch.bool)
+    mask[1, 10:] = False
+
+    out = model(tokens, mask = mask)
+    assert out.shape == (2, 16, 64)
+
+    changed_tokens = tokens.clone()
+    changed_tokens[1, 10:] = l2norm(torch.randn(6, 64))
+
+    changed_out = model(changed_tokens, mask = mask)
+    assert torch.allclose(out[1, :10], changed_out[1, :10], atol = 1e-5)
+
 def test_euclidean_attention_causality_and_tie_qk():
     torch.manual_seed(0)
     attn = EuclideanAttention(32, dim_head = 16, heads = 2, causal = True, tie_qk = True)

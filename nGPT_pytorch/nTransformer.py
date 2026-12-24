@@ -276,13 +276,20 @@ class Attention(Module):
         if exists(mask):
             mask = rearrange(mask, 'b j -> b 1 1 j')
 
+            # fold in the causal mask, as sdpa does not accept an attention mask together with is_causal
+
+            if self.causal:
+                i, j = q.shape[-2], k.shape[-2]
+                causal_mask = torch.ones((i, j), device = x.device, dtype = torch.bool).triu(j - i + 1)
+                mask = mask & ~causal_mask
+
         # scale is sqrt(dk)
 
         with self.sdpa_context_manager():
             out = F.scaled_dot_product_attention(
                 q, k, v,
                 attn_mask = mask,
-                is_causal = self.causal,
+                is_causal = self.causal and not exists(mask),
                 scale = self.attn_scale
             )
 
